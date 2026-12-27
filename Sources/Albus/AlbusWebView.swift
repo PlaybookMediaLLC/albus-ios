@@ -38,8 +38,8 @@ public final class AlbusMessengerViewController: UIViewController,
 
     public let client: AlbusClient
     private let initialOptions: AlbusPresentOptions?
-    private let onOpenExternalURL: (@MainActor @Sendable (URL) -> Void)?
-    private let onDismiss: (@MainActor @Sendable () -> Void)?
+    private let onOpenExternalURL: (@MainActor (URL) -> Void)?
+    private let onDismiss: (@MainActor () -> Void)?
 
     private var webView: WKWebView?
     private var userContentController: WKUserContentController?
@@ -49,12 +49,12 @@ public final class AlbusMessengerViewController: UIViewController,
     private var isCleanedUp = false
 
     public init(
-        client: AlbusClient = Albus.shared,
+        client: AlbusClient? = nil,
         initialOptions: AlbusPresentOptions? = nil,
-        onOpenExternalURL: (@MainActor @Sendable (URL) -> Void)? = nil,
-        onDismiss: (@MainActor @Sendable () -> Void)? = nil
+        onOpenExternalURL: (@MainActor (URL) -> Void)? = nil,
+        onDismiss: (@MainActor () -> Void)? = nil
     ) {
-        self.client = client
+        self.client = client ?? Albus.shared
         self.initialOptions = initialOptions
         self.onOpenExternalURL = onOpenExternalURL
         self.onDismiss = onDismiss

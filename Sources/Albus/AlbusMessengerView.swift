@@ -3,19 +3,20 @@ import SwiftUI
 import UIKit
 
 /// SwiftUI view embedding the hardened Albus in-app messenger inside sheets or navigation stacks.
+@MainActor
 public struct AlbusMessengerView: UIViewControllerRepresentable {
     public let client: AlbusClient
     public let options: AlbusPresentOptions?
-    public let onOpenExternalURL: (@MainActor @Sendable (URL) -> Void)?
-    public let onDismiss: (@MainActor @Sendable () -> Void)?
+    public let onOpenExternalURL: (@MainActor (URL) -> Void)?
+    public let onDismiss: (@MainActor () -> Void)?
 
     public init(
-        client: AlbusClient = Albus.shared,
+        client: AlbusClient? = nil,
         options: AlbusPresentOptions? = nil,
-        onOpenExternalURL: (@MainActor @Sendable (URL) -> Void)? = nil,
-        onDismiss: (@MainActor @Sendable () -> Void)? = nil
+        onOpenExternalURL: (@MainActor (URL) -> Void)? = nil,
+        onDismiss: (@MainActor () -> Void)? = nil
     ) {
-        self.client = client
+        self.client = client ?? Albus.shared
         self.options = options
         self.onOpenExternalURL = onOpenExternalURL
         self.onDismiss = onDismiss
