@@ -175,4 +175,38 @@ final class AlbusAPITests: XCTestCase {
         let errored = await api.fetchWorkspaceSlug()
         XCTAssertNil(errored)
     }
+
+    func testRejectsOversizedHTTPResponsesBeforeDecoding() async throws {
+        let server = MockAlbusServer()
+        let oversizedBody = Data(repeating: 0x61, count: AlbusAPIClient.maxResponseBytes + 1)
+        server.setRawCustomHandler { req in
+            if req.url.hasSuffix("/unread") {
+                return (
+                    200,
+                    [
+                        "Content-Type": "application/json",
+                        "Content-Length": String(oversizedBody.count),
+                    ],
+                    oversizedBody
+                )
+            }
+            return nil
+        }
+
+        let api = try AlbusAPIClient(configuration: AlbusConfiguration(
+            instanceUrl: "https://support.acme.test",
+            workspace: "acme",
+            urlSession: server.urlSession
+        ))
+
+        do {
+            _ = try await api.getUnreadCount(token: "wgs_test")
+            XCTFail("Expected networkError for oversized response")
+        } catch let error as AlbusError {
+            guard case .networkError(let message) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(message.contains("maximum allowed size"))
+        }
+    }
 }

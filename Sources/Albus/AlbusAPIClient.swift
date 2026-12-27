@@ -87,6 +87,16 @@ public final class AlbusAPIClient: @unchecked Sendable {
     public static let defaultRetryAfterSeconds: TimeInterval = 5.0
     public static let minRetryAfterSeconds: TimeInterval = 1.0
     public static let maxRetryAfterSeconds: TimeInterval = 300.0
+    public static let maxResponseBytes: Int = 1_048_576
+    public static let defaultRequestTimeoutSeconds: TimeInterval = 30.0
+
+    private static let defaultSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
 
     public let instanceOrigin: String
     public let widgetBaseUrl: String
@@ -150,7 +160,7 @@ public final class AlbusAPIClient: @unchecked Sendable {
         self.widgetBaseUrl = resolvedWidgetBaseUrl
         self.workspace = configuration.workspace
         self.product = configuration.product
-        self.session = configuration.urlSession ?? .shared
+        self.session = configuration.urlSession ?? Self.defaultSession
         self.now = now
     }
 
@@ -402,6 +412,8 @@ public final class AlbusAPIClient: @unchecked Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.httpShouldHandleCookies = false
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = Self.defaultRequestTimeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         if let bodyData {
@@ -416,6 +428,7 @@ public final class AlbusAPIClient: @unchecked Sendable {
         let data: Data
         let response: URLResponse
         do {
+            try Task.checkCancellation()
             (data, response) = try await session.data(for: request)
         } catch {
             throw AlbusError.networkError(error.localizedDescription)
@@ -423,6 +436,12 @@ public final class AlbusAPIClient: @unchecked Sendable {
 
         guard let http = response as? HTTPURLResponse else {
             throw AlbusError.networkError("Invalid HTTP response")
+        }
+
+        if response.expectedContentLength > Int64(Self.maxResponseBytes) || data.count > Self.maxResponseBytes {
+            throw AlbusError.networkError(
+                "Response exceeds maximum allowed size (\(Self.maxResponseBytes) bytes)"
+            )
         }
 
         guard (200...299).contains(http.statusCode) else {

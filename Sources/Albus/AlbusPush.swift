@@ -126,7 +126,9 @@ public enum AlbusPush {
 
     private static func isVersionOne(_ value: Any?) -> Bool {
         guard let value else { return false }
-        if value is Bool { return false }
+        // Check exact Swift Bool type rather than `value is Bool` because on Darwin Foundation
+        // `NSNumber(value: 1) is Bool` evaluates to `true`.
+        if type(of: value) == Bool.self { return false }
         if let str = value as? String {
             return str == "1"
         }
@@ -134,7 +136,7 @@ public enum AlbusPush {
             if CFGetTypeID(number) == CFBooleanGetTypeID() {
                 return false
             }
-            return number.intValue == 1 && number.doubleValue == 1.0
+            return number.doubleValue == 1.0 && number.intValue == 1
         }
         if let intVal = value as? Int {
             return intVal == 1

@@ -36,6 +36,39 @@ final class TestClock: @unchecked Sendable {
     }
 }
 
+final class AsyncSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+            signaled = true
+            let current = waiters
+            waiters.removeAll()
+            return current
+        }
+        for continuation in toResume {
+            continuation.resume()
+        }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let shouldResumeImmediately: Bool = lock.withLock {
+                if signaled {
+                    return true
+                }
+                waiters.append(continuation)
+                return false
+            }
+            if shouldResumeImmediately {
+                continuation.resume()
+            }
+        }
+    }
+}
+
 final class DebugLogRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [(String, [String: String])] = []
@@ -108,14 +141,18 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
 
+        let capturedRequest = request
         let bodyData = Self.readBody(from: request)
-        do {
-            let (response, data) = try handler(request, bodyData)
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
-            client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                let (response, data) = try handler(capturedRequest, bodyData)
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
         }
     }
 
@@ -161,6 +198,7 @@ final class MockAlbusServer: @unchecked Sendable {
     private var anonymousRetryAfter: String?
     private var identifyStatus: Int = 200
     private var customHandler: (@Sendable (RecordedHTTPRequest) -> (Int, [String: String], Any)?)?
+    private var rawCustomHandler: (@Sendable (RecordedHTTPRequest) -> (Int, [String: String], Data)?)?
 
     let urlSession: URLSession
 
@@ -191,7 +229,6 @@ final class MockAlbusServer: @unchecked Sendable {
 
     deinit {
         MockURLProtocol.unregister(id: sessionId)
-        urlSession.invalidateAndCancel()
     }
 
     var calls: [RecordedHTTPRequest] {
@@ -232,6 +269,10 @@ final class MockAlbusServer: @unchecked Sendable {
         lock.withLock { customHandler = handler }
     }
 
+    func setRawCustomHandler(_ handler: (@Sendable (RecordedHTTPRequest) -> (Int, [String: String], Data)?)?) {
+        lock.withLock { rawCustomHandler = handler }
+    }
+
     private func handle(request: URLRequest, bodyData: Data?) -> (HTTPURLResponse, Data) {
         let urlString = request.url?.absoluteString ?? ""
         let method = request.httpMethod ?? "GET"
@@ -244,12 +285,28 @@ final class MockAlbusServer: @unchecked Sendable {
             rawBody: rawBody
         )
 
-        let override: (Int, [String: String], Any)? = lock.withLock {
+        let (override, rawOverride): (
+            (@Sendable (RecordedHTTPRequest) -> (Int, [String: String], Any)?)?,
+            (@Sendable (RecordedHTTPRequest) -> (Int, [String: String], Data)?)?
+        ) = lock.withLock {
             _calls.append(recorded)
-            return customHandler?(recorded)
+            return (customHandler, rawCustomHandler)
         }
 
-        if let (status, headers, payload) = override {
+        // Invoke custom handlers OUTSIDE `lock` so concurrent requests (e.g. identify() racing
+        // with a gated setPushToken() or logout() racing with anonymous-session) never deadlock!
+        if let rawResult = rawOverride?(recorded) {
+            let (status, headers, rawData) = rawResult
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            )!
+            return (response, rawData)
+        }
+
+        if let (status, headers, payload) = override?(recorded) {
             return buildResponse(url: request.url!, status: status, headers: headers, payload: payload)
         }
 

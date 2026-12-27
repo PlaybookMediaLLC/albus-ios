@@ -283,7 +283,7 @@ public final class AlbusSubscription: @unchecked Sendable {
 }
 
 /// Persisted widget session record stored in Keychain or custom session storage.
-public struct AlbusStoredSession: Codable, Sendable, Equatable {
+public struct AlbusStoredSession: Codable, Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
     public let token: String
     public let identified: Bool
     public let user: AlbusUser?
@@ -300,10 +300,18 @@ public struct AlbusStoredSession: Codable, Sendable, Equatable {
         self.user = user
         self.savedAt = savedAt
     }
+
+    public var description: String {
+        "AlbusStoredSession(token: [REDACTED], identified: \(identified), user: \(user != nil ? "present" : "nil"), savedAt: \(savedAt))"
+    }
+
+    public var debugDescription: String {
+        description
+    }
 }
 
 /// Persisted APNs push device registration record.
-public struct AlbusStoredPushRecord: Codable, Sendable, Equatable {
+public struct AlbusStoredPushRecord: Codable, Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
     public let token: String
     public let provider: String
     public let appId: String
@@ -320,10 +328,18 @@ public struct AlbusStoredPushRecord: Codable, Sendable, Equatable {
         self.appId = appId
         self.environment = environment
     }
+
+    public var description: String {
+        "AlbusStoredPushRecord(token: [REDACTED], provider: \(provider), appId: \(appId), environment: \(environment.rawValue))"
+    }
+
+    public var debugDescription: String {
+        description
+    }
 }
 
 /// Immutable snapshot of current messenger UI and session state.
-public struct AlbusMessengerSnapshot: Sendable, Equatable {
+public struct AlbusMessengerSnapshot: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
     public let configured: Bool
     public let visible: Bool
     public let presentOptions: AlbusPresentOptions?
@@ -348,5 +364,13 @@ public struct AlbusMessengerSnapshot: Sendable, Equatable {
         self.url = url
         self.instanceOrigin = instanceOrigin
         self.session = session
+    }
+
+    public var description: String {
+        "AlbusMessengerSnapshot(configured: \(configured), visible: \(visible), presentOptions: \(String(describing: presentOptions)), unreadCount: \(unreadCount), url: \(String(describing: url)), instanceOrigin: \(String(describing: instanceOrigin)), session: \(session.map(\.description) ?? "nil"))"
+    }
+
+    public var debugDescription: String {
+        description
     }
 }

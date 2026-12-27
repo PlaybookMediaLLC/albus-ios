@@ -29,9 +29,10 @@ public final class InMemorySessionStorage: AlbusSessionStorage, @unchecked Senda
 }
 
 /// Keychain-backed persistent storage using `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
-public final class KeychainSessionStorage: AlbusSessionStorage, Sendable {
+public final class KeychainSessionStorage: AlbusSessionStorage, @unchecked Sendable {
     public let service: String
     public let accessGroup: String?
+    private let lock = NSLock()
 
     public init(
         service: String = "com.playbookmedia.albus.sdk",
@@ -54,39 +55,49 @@ public final class KeychainSessionStorage: AlbusSessionStorage, Sendable {
     }
 
     public func getItem(_ key: String) -> String? {
-        var query = baseQuery(for: key)
-        query[kSecReturnData as String] = kCFBooleanTrue
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        lock.withLock {
+            var query = baseQuery(for: key)
+            query[kSecReturnData as String] = kCFBooleanTrue
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
 
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            return nil
+            var result: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            guard status == errSecSuccess, let data = result as? Data else {
+                return nil
+            }
+            return String(data: data, encoding: .utf8)
         }
-        return String(data: data, encoding: .utf8)
     }
 
     public func setItem(_ key: String, value: String) {
         guard let data = value.data(using: .utf8) else { return }
 
-        var addQuery = baseQuery(for: key)
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        lock.withLock {
+            var addQuery = baseQuery(for: key)
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        if addStatus == errSecDuplicateItem {
-            let searchQuery = baseQuery(for: key)
-            let attributesToUpdate: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            ]
-            SecItemUpdate(searchQuery as CFDictionary, attributesToUpdate as CFDictionary)
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            if addStatus == errSecDuplicateItem {
+                let searchQuery = baseQuery(for: key)
+                let attributesToUpdate: [String: Any] = [
+                    kSecValueData as String: data,
+                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                ]
+                let updateStatus = SecItemUpdate(searchQuery as CFDictionary, attributesToUpdate as CFDictionary)
+                if updateStatus != errSecSuccess {
+                    SecItemDelete(searchQuery as CFDictionary)
+                    _ = SecItemAdd(addQuery as CFDictionary, nil)
+                }
+            }
         }
     }
 
     public func removeItem(_ key: String) {
-        let query = baseQuery(for: key)
-        SecItemDelete(query as CFDictionary)
+        lock.withLock {
+            let query = baseQuery(for: key)
+            SecItemDelete(query as CFDictionary)
+        }
     }
 }
 

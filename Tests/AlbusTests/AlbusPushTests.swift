@@ -112,6 +112,83 @@ final class AlbusPushTests: XCTestCase {
         XCTAssertNil(AlbusPush.parse(tooLong))
     }
 
+    func testDarwinNSNumberAndJSONDeserializedAPNsV1PayloadNotDroppedAsBool() throws {
+        // Real APNs userInfo dictionaries decoded from JSON/ObjC represent numbers as NSNumber,
+        // where `NSNumber(value: 1) is Bool == true` on Darwin Foundation.
+        let apnsJSON = #"{"aps":{"alert":"New reply"},"quills":{"v":1,"workspace":"acme","conversationId":"conv_json_1","messageId":"msg_json_1"}}"#
+        let apnsObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(apnsJSON.utf8)) as? [AnyHashable: Any]
+        )
+        let parsedAPNs = try XCTUnwrap(AlbusPush.parse(apnsObj))
+        XCTAssertEqual(parsedAPNs.v, 1)
+        XCTAssertEqual(parsedAPNs.workspace, "acme")
+        XCTAssertEqual(parsedAPNs.conversationId, "conv_json_1")
+        XCTAssertEqual(parsedAPNs.messageId, "msg_json_1")
+
+        let fcmJSON = #"{"data":{"quills_v":1,"workspace":"acme","conversation_id":"conv_fcm_1","message_id":"msg_fcm_1"}}"#
+        let fcmObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(fcmJSON.utf8)) as? [AnyHashable: Any]
+        )
+        XCTAssertEqual(AlbusPush.parse(fcmObj)?.conversationId, "conv_fcm_1")
+
+        // Explicit NSNumber(value: 1) must succeed; NSNumber(value: 0), booleans, and floats must fail.
+        let nsNumOne: [AnyHashable: Any] = [
+            "quills": [
+                "v": NSNumber(value: 1),
+                "workspace": "acme",
+                "conversationId": "conv_ns1",
+                "messageId": "msg_ns1",
+            ],
+        ]
+        XCTAssertEqual(AlbusPush.parse(nsNumOne)?.conversationId, "conv_ns1")
+
+        let nsNumZero: [AnyHashable: Any] = [
+            "quills": [
+                "v": NSNumber(value: 0),
+                "workspace": "acme",
+                "conversationId": "conv_ns0",
+                "messageId": "msg_ns0",
+            ],
+        ]
+        XCTAssertNil(AlbusPush.parse(nsNumZero))
+
+        let nsBoolTrue: [AnyHashable: Any] = [
+            "quills": [
+                "v": NSNumber(value: true),
+                "workspace": "acme",
+                "conversationId": "conv_bool_t",
+                "messageId": "msg_bool_t",
+            ],
+        ]
+        XCTAssertNil(AlbusPush.parse(nsBoolTrue))
+
+        let nsBoolFalse: [AnyHashable: Any] = [
+            "quills": [
+                "v": NSNumber(value: false),
+                "workspace": "acme",
+                "conversationId": "conv_bool_f",
+                "messageId": "msg_bool_f",
+            ],
+        ]
+        XCTAssertNil(AlbusPush.parse(nsBoolFalse))
+
+        let jsonBoolTrue = #"{"quills":{"v":true,"workspace":"acme","conversationId":"conv_jt","messageId":"msg_jt"}}"#
+        let jsonBoolObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(jsonBoolTrue.utf8)) as? [AnyHashable: Any]
+        )
+        XCTAssertNil(AlbusPush.parse(jsonBoolObj))
+
+        let nsFloat: [AnyHashable: Any] = [
+            "quills": [
+                "v": NSNumber(value: 1.5),
+                "workspace": "acme",
+                "conversationId": "conv_flt",
+                "messageId": "msg_flt",
+            ],
+        ]
+        XCTAssertNil(AlbusPush.parse(nsFloat))
+    }
+
     func testMatchesWorkspaceAndShouldShowForeground() {
         XCTAssertTrue(AlbusPush.matchesWorkspace("ACME-Slug", configured: "ws_123", resolvedSlug: "acme-slug"))
         XCTAssertTrue(AlbusPush.matchesWorkspace("ws_123", configured: "WS_123", resolvedSlug: "acme-slug"))

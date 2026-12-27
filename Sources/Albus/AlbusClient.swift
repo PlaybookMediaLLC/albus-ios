@@ -29,7 +29,7 @@ public final class AlbusClient {
     private var metadata: [String: String?]?
     private var workspaceSlug: String?
 
-    private var slugTask: Task<String?, Never>?
+    private let slugTaskBox = CancellableTaskBox<String?>()
     private var authGeneration: UInt64 = 0
 
     private let commands = WebViewCommandQueue()
@@ -39,6 +39,10 @@ public final class AlbusClient {
 
     public init(now: @escaping @Sendable () -> Date = { Date() }) {
         self.now = now
+    }
+
+    deinit {
+        slugTaskBox.cancel()
     }
 
     // MARK: - Configuration & Read-Only State
@@ -77,7 +81,7 @@ public final class AlbusClient {
             now: now
         )
 
-        slugTask?.cancel()
+        slugTaskBox.cancel()
         authGeneration &+= 1
 
         self.configuration = configuration
@@ -96,7 +100,7 @@ public final class AlbusClient {
         self.workspaceSlug = nil
         self.commands.reset()
 
-        self.slugTask = Task { [weak self, apiClient] in
+        let task = Task { [weak self, apiClient] in
             let slug = await apiClient.fetchWorkspaceSlug()
             guard let self, self.api === apiClient else { return slug }
             if let slug {
@@ -104,6 +108,7 @@ public final class AlbusClient {
             }
             return slug
         }
+        self.slugTaskBox.set(task)
 
         log("configured", details: [
             "workspace": apiClient.workspace,
@@ -140,12 +145,15 @@ public final class AlbusClient {
 
         let existing = self.session ?? store.loadSession()
         let previousToken = (existing != nil && existing?.identified == false) ? existing?.token : nil
+        let startGeneration = authGeneration
 
         do {
             let identified = try await api.identify(ssoToken: trimmed, previousToken: previousToken)
-            guard self.api === api else {
-                let error = "SDK was reconfigured during identify"
-                return AlbusIdentifyResult(success: false, user: nil, error: error)
+            guard self.api === api, self.authGeneration == startGeneration else {
+                let error = "Session state changed during identify"
+                let result = AlbusIdentifyResult(success: false, user: nil, error: error)
+                emit(.identify(success: false, user: nil, anonymous: false, error: error))
+                return result
             }
 
             let newSession = AlbusStoredSession(
@@ -155,8 +163,18 @@ public final class AlbusClient {
                 savedAt: now()
             )
             authGeneration &+= 1
+            let identifiedGeneration = authGeneration
             store.saveSession(newSession)
             self.session = newSession
+
+            commands.sendIfReady(.session(token: newSession.token, user: newSession.user))
+            log("identified customer", details: [
+                "mergedAnonymous": String(previousToken != nil),
+            ])
+
+            let result = AlbusIdentifyResult(success: true, user: identified.user)
+            emit(.identify(success: true, user: identified.user, anonymous: false, error: nil))
+            notifySnapshotListeners()
 
             if let storedPush = self.pushRecord ?? store.loadPush() {
                 self.pushRecord = storedPush
@@ -168,16 +186,9 @@ public final class AlbusClient {
                 )
             }
 
-            commands.sendIfReady(.session(token: newSession.token, user: newSession.user))
-            log("identified customer", details: [
-                "mergedAnonymous": String(previousToken != nil),
-            ])
-
-            let result = AlbusIdentifyResult(success: true, user: identified.user)
-            emit(.identify(success: true, user: identified.user, anonymous: false, error: nil))
-            notifySnapshotListeners()
-
-            _ = await getUnreadCount()
+            if self.api === api, self.authGeneration == identifiedGeneration {
+                _ = await getUnreadCount()
+            }
             return result
         } catch {
             let message = error.localizedDescription
@@ -197,18 +208,10 @@ public final class AlbusClient {
         let activeSession = self.session ?? store.loadSession()
         let storedPush = self.pushRecord ?? store.loadPush()
 
-        if let activeSession, let storedPush {
-            _ = try? await api.unregisterPushDevice(
-                token: activeSession.token,
-                deviceToken: storedPush.token
-            )
-        }
-        if let activeSession {
-            await api.revokeSession(token: activeSession.token)
-        }
-
-        store.clearSession()
+        // Advance generation and wipe local state synchronously BEFORE network teardown so
+        // in-flight requests cannot resurrect or overwrite Keychain/session state.
         authGeneration &+= 1
+        store.clearSession()
 
         let wasVisible = self.visible
         self.session = nil
@@ -223,6 +226,16 @@ public final class AlbusClient {
         }
         log("logged out")
         notifySnapshotListeners()
+
+        if let activeSession, let storedPush {
+            _ = try? await api.unregisterPushDevice(
+                token: activeSession.token,
+                deviceToken: storedPush.token
+            )
+        }
+        if let activeSession {
+            await api.revokeSession(token: activeSession.token)
+        }
     }
 
     // MARK: - Messenger Presentation & Controls
@@ -320,8 +333,13 @@ public final class AlbusClient {
             }
 
             do {
-                let (fresh, _) = try await ensureActiveSession(api: api, store: store, current: nil)
-                guard self.api === api, self.authGeneration == startGeneration else {
+                let (fresh, _, stale) = try await ensureActiveSession(
+                    api: api,
+                    store: store,
+                    current: nil,
+                    expectedGeneration: startGeneration
+                )
+                guard !stale, self.api === api, self.authGeneration == startGeneration else {
                     return unreadCount
                 }
                 self.session = fresh
@@ -400,7 +418,33 @@ public final class AlbusClient {
         store.savePush(record)
         self.pushRecord = record
 
-        let (activeSession, _) = try await ensureActiveSession(api: api, store: store, current: self.session)
+        let startGeneration = authGeneration
+        let (activeSession, _, stale) = try await ensureActiveSession(
+            api: api,
+            store: store,
+            current: self.session,
+            expectedGeneration: startGeneration
+        )
+        guard !stale, self.api === api, self.authGeneration == startGeneration else {
+            guard self.api === api, let currentSession = self.session else {
+                throw AlbusError.sessionExpired
+            }
+            let currentGen = authGeneration
+            let result = try await api.registerPushDevice(
+                token: currentSession.token,
+                deviceToken: trimmed,
+                appId: appId,
+                environment: environment
+            )
+            if self.api === api, self.authGeneration == currentGen {
+                notifySnapshotListeners()
+            }
+            log("registered push device", details: [
+                "provider": "apns",
+                "pushConfigured": String(result.pushConfigured),
+            ])
+            return result
+        }
         self.session = activeSession
 
         do {
@@ -410,13 +454,38 @@ public final class AlbusClient {
                 appId: appId,
                 environment: environment
             )
-            notifySnapshotListeners()
+            if self.api === api, self.authGeneration == startGeneration {
+                notifySnapshotListeners()
+            }
             log("registered push device", details: [
                 "provider": "apns",
                 "pushConfigured": String(result.pushConfigured),
             ])
             return result
         } catch let error as AlbusError where isUnauthorized(error) {
+            // If authGeneration changed concurrently (e.g. identify() merged and invalidated the
+            // old anonymous token, or logout() ran), NEVER wipe Keychain or self.session.
+            guard self.api === api, self.authGeneration == startGeneration else {
+                if self.api === api, let currentSession = self.session {
+                    let currentGen = authGeneration
+                    let retryResult = try await api.registerPushDevice(
+                        token: currentSession.token,
+                        deviceToken: trimmed,
+                        appId: appId,
+                        environment: environment
+                    )
+                    if self.api === api, self.authGeneration == currentGen {
+                        notifySnapshotListeners()
+                    }
+                    log("registered push device", details: [
+                        "provider": "apns",
+                        "pushConfigured": String(retryResult.pushConfigured),
+                    ])
+                    return retryResult
+                }
+                throw error
+            }
+
             store.clearSession()
             self.session = nil
 
@@ -426,7 +495,15 @@ public final class AlbusClient {
                 throw AlbusError.sessionExpired
             }
 
-            let (fresh, _) = try await ensureActiveSession(api: api, store: store, current: nil)
+            let (fresh, _, freshStale) = try await ensureActiveSession(
+                api: api,
+                store: store,
+                current: nil,
+                expectedGeneration: startGeneration
+            )
+            guard !freshStale, self.api === api, self.authGeneration == startGeneration else {
+                throw error
+            }
             self.session = fresh
             let result = try await api.registerPushDevice(
                 token: fresh.token,
@@ -434,7 +511,9 @@ public final class AlbusClient {
                 appId: appId,
                 environment: environment
             )
-            notifySnapshotListeners()
+            if self.api === api, self.authGeneration == startGeneration {
+                notifySnapshotListeners()
+            }
             log("registered push device", details: [
                 "provider": "apns",
                 "pushConfigured": String(result.pushConfigured),
@@ -452,7 +531,8 @@ public final class AlbusClient {
     /// `/config.json` when needed, and presenting the referenced conversation.
     @discardableResult
     public func handlePush(_ payload: AlbusPushPayload) async -> Bool {
-        if !matchesWorkspace(payload.workspace), let slugTask {
+        guard api != nil else { return false }
+        if !matchesWorkspace(payload.workspace), let slugTask = slugTaskBox.current() {
             _ = await slugTask.value
         }
         guard matchesWorkspace(payload.workspace) else { return false }
@@ -571,11 +651,17 @@ public final class AlbusClient {
         commands.detach(host)
     }
 
+    /// Returns `true` if `host` is the currently attached active WebView host.
+    public func isAttachedWebView(_ host: any AlbusWebViewHost) -> Bool {
+        commands.isAttached(host)
+    }
+
     /// Validates and routes an inbound message from `window.webkit.messageHandlers.quills`.
     public func handleWebViewMessage(
         rawData: String,
         sourceURL: URL?,
-        isMainFrame: Bool
+        isMainFrame: Bool,
+        onOpenExternalURL: (@MainActor (URL) -> Void)? = nil
     ) {
         guard let api else { return }
         guard let event = parseWebViewBridgeMessage(
@@ -612,8 +698,9 @@ public final class AlbusClient {
 
         case .identify(let success, let user, let anonymous, let error):
             if error == "SESSION_EXPIRED" {
+                let expectedGeneration = authGeneration
                 Task { [weak self] in
-                    await self?.handleBridgeSessionExpired()
+                    await self?.handleBridgeSessionExpired(expectedGeneration: expectedGeneration)
                 }
             } else {
                 emit(.identify(success: success, user: user, anonymous: anonymous, error: error))
@@ -629,7 +716,11 @@ public final class AlbusClient {
             else {
                 return
             }
-            openExternalURL(targetURL)
+            if let onOpenExternalURL {
+                onOpenExternalURL(targetURL)
+            } else {
+                openExternalURL(targetURL)
+            }
         }
     }
 
@@ -669,15 +760,25 @@ public final class AlbusClient {
     private func ensureActiveSession(
         api: AlbusAPIClient,
         store: AlbusSessionStore,
-        current: AlbusStoredSession?
-    ) async throws -> (session: AlbusStoredSession, minted: Bool) {
+        current: AlbusStoredSession?,
+        expectedGeneration: UInt64
+    ) async throws -> (session: AlbusStoredSession, minted: Bool, stale: Bool) {
         if let current {
-            return (current, false)
+            return (current, false, false)
         }
         if let loaded = store.loadSession() {
-            return (loaded, false)
+            return (loaded, false, false)
         }
         let token = try await api.mintAnonymousSession()
+        guard self.api === api, self.authGeneration == expectedGeneration else {
+            let discarded = AlbusStoredSession(
+                token: token,
+                identified: false,
+                user: nil,
+                savedAt: now()
+            )
+            return (discarded, true, true)
+        }
         let minted = AlbusStoredSession(
             token: token,
             identified: false,
@@ -685,19 +786,20 @@ public final class AlbusClient {
             savedAt: now()
         )
         store.saveSession(minted)
-        return (minted, true)
+        return (minted, true, false)
     }
 
     private func syncSessionToWebView() async {
         guard let api, let store else { return }
         let startGeneration = authGeneration
         do {
-            let (activeSession, minted) = try await ensureActiveSession(
+            let (activeSession, minted, stale) = try await ensureActiveSession(
                 api: api,
                 store: store,
-                current: self.session
+                current: self.session,
+                expectedGeneration: startGeneration
             )
-            guard self.api === api, self.authGeneration == startGeneration, self.commands.isReady else {
+            guard !stale, self.api === api, self.authGeneration == startGeneration, self.commands.isReady else {
                 return
             }
             self.session = activeSession
@@ -712,19 +814,25 @@ public final class AlbusClient {
         }
     }
 
-    private func handleBridgeSessionExpired() async {
+    private func handleBridgeSessionExpired(expectedGeneration: UInt64) async {
         guard let api, let store else { return }
-        let wasIdentified = self.session?.identified == true
+        guard self.api === api, self.authGeneration == expectedGeneration, self.commands.isReady else {
+            return
+        }
+        guard let active = self.session ?? store.loadSession() else {
+            return
+        }
+
+        authGeneration &+= 1
         self.session = nil
         store.clearSession()
 
-        if wasIdentified {
+        if active.identified {
             emitSessionExpired()
             notifySnapshotListeners()
             return
         }
 
-        guard self.api === api else { return }
         await syncSessionToWebView()
     }
 
@@ -814,5 +922,27 @@ public final class AlbusClient {
         for listener in Array(snapshotListeners.values) {
             listener()
         }
+    }
+}
+
+private final class CancellableTaskBox<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Value, Never>?
+
+    func set(_ newTask: Task<Value, Never>?) {
+        let previous: Task<Value, Never>? = lock.withLock {
+            let old = task
+            task = newTask
+            return old
+        }
+        previous?.cancel()
+    }
+
+    func current() -> Task<Value, Never>? {
+        lock.withLock { task }
+    }
+
+    func cancel() {
+        set(nil)
     }
 }

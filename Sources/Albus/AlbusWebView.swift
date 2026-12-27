@@ -18,19 +18,89 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// Thread-safe holder allowing `AlbusMessengerViewController.deinit` (nonisolated in Swift 6)
+/// to deterministically tear down subscriptions, NotificationCenter observers, and script handlers.
+private final class WebViewLifecycleResources: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closeSubscription: AlbusSubscription?
+    private var foregroundObserver: NSObjectProtocol?
+    private var userContentController: WKUserContentController?
+    private let handlerName: String
+
+    init(handlerName: String) {
+        self.handlerName = handlerName
+    }
+
+    func setCloseSubscription(_ subscription: AlbusSubscription?) {
+        let previous: AlbusSubscription? = lock.withLock {
+            let old = closeSubscription
+            closeSubscription = subscription
+            return old
+        }
+        previous?.cancel()
+    }
+
+    func setForegroundObserver(_ observer: NSObjectProtocol?) {
+        let previous: NSObjectProtocol? = lock.withLock {
+            let old = foregroundObserver
+            foregroundObserver = observer
+            return old
+        }
+        if let previous {
+            NotificationCenter.default.removeObserver(previous)
+        }
+    }
+
+    func hasForegroundObserver() -> Bool {
+        lock.withLock { foregroundObserver != nil }
+    }
+
+    func setUserContentController(_ controller: WKUserContentController?) {
+        lock.withLock { userContentController = controller }
+    }
+
+    func teardown() {
+        let (sub, obs, controller): (AlbusSubscription?, NSObjectProtocol?, WKUserContentController?) = lock.withLock {
+            let values = (closeSubscription, foregroundObserver, userContentController)
+            closeSubscription = nil
+            foregroundObserver = nil
+            userContentController = nil
+            return values
+        }
+
+        sub?.cancel()
+        if let obs {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let controller {
+            let name = handlerName
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    controller.removeScriptMessageHandler(forName: name)
+                }
+            } else {
+                Task { @MainActor in
+                    controller.removeScriptMessageHandler(forName: name)
+                }
+            }
+        }
+    }
+}
+
 /// Hardened `WKWebView` view controller hosting the Albus `/widget/native` messenger.
 ///
 /// Security guarantees:
 /// - Registers `WKScriptMessageHandler` under `"quills"` via a weak proxy (no retain cycle).
-/// - Fail-closed origin and `isMainFrame` validation on every inbound bridge message.
+/// - Fail-closed `securityOrigin`, `request.url`, and `isMainFrame` validation on every inbound bridge message.
 /// - Navigation restricted strictly to `about:blank` and the configured `instanceOrigin`.
-/// - External `http(s)` links and popup targets route to the OS browser or `onOpenExternalURL`.
+/// - External `http(s)` links, popup targets, and `"navigate"` events route to `onOpenExternalURL` or OS browser.
 /// - Keeps the initial WebView URL stable once loaded; subsequent updates use `QuillsNative.receive`.
 @MainActor
 public final class AlbusMessengerViewController: UIViewController,
     WKNavigationDelegate,
     WKUIDelegate,
     WKScriptMessageHandler,
+    UIAdaptivePresentationControllerDelegate,
     AlbusWebViewHost
 {
     /// Exact message handler name expected by `packages/widget/src/native/host.ts`.
@@ -41,12 +111,11 @@ public final class AlbusMessengerViewController: UIViewController,
     private let onOpenExternalURL: (@MainActor (URL) -> Void)?
     private let onDismiss: (@MainActor () -> Void)?
 
+    private let resources = WebViewLifecycleResources(handlerName: AlbusMessengerViewController.scriptMessageHandlerName)
     private var webView: WKWebView?
-    private var userContentController: WKUserContentController?
     private var loadedURL: URL?
-    private var closeSubscription: AlbusSubscription?
-    private var foregroundObserver: NSObjectProtocol?
     private var isCleanedUp = false
+    private var hasNotifiedDismiss = false
 
     public init(
         client: AlbusClient? = nil,
@@ -64,6 +133,10 @@ public final class AlbusMessengerViewController: UIViewController,
     @available(*, unavailable)
     public required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported; use init(client:initialOptions:onOpenExternalURL:onDismiss:)")
+    }
+
+    deinit {
+        resources.teardown()
     }
 
     public override func viewDidLoad() {
@@ -96,12 +169,19 @@ public final class AlbusMessengerViewController: UIViewController,
             wkWebView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
 
-        self.userContentController = contentController
+        resources.setUserContentController(contentController)
         self.webView = wkWebView
 
+        let currentSnapshot = client.snapshot()
         if let initialOptions {
-            client.present(initialOptions)
-        } else if !client.snapshot().visible {
+            // Preserve an existing push/deep-link conversationId when mounting a generic sheet view.
+            let preservesExistingDeepLink = currentSnapshot.visible
+                && currentSnapshot.presentOptions?.conversationId != nil
+                && initialOptions.conversationId == nil
+            if !preservesExistingDeepLink {
+                client.present(initialOptions)
+            }
+        } else if !currentSnapshot.visible {
             client.present()
         }
 
@@ -112,6 +192,9 @@ public final class AlbusMessengerViewController: UIViewController,
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        if parent == nil, presentationController?.delegate == nil {
+            presentationController?.delegate = self
+        }
         client.attachWebView(self)
         startObservingForeground()
         loadInitialURLIfNeeded()
@@ -124,13 +207,30 @@ public final class AlbusMessengerViewController: UIViewController,
 
     public override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if isBeingDismissed || isMovingFromParent {
-            let stillVisible = client.snapshot().visible
-            detachAndCleanup()
-            if stillVisible {
-                client.dismiss()
-            }
+        let isDismissingHierarchy = sequence(first: self as UIViewController, next: \.parent).contains {
+            $0.isBeingDismissed || $0.isMovingFromParent
         }
+        if isDismissingHierarchy {
+            handleHostDismissal()
+        }
+    }
+
+    // MARK: - UIAdaptivePresentationControllerDelegate
+
+    public func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        handleHostDismissal()
+    }
+
+    /// Synchronizes SDK visibility, fires `onDismiss` once, and tears down resources when the
+    /// hosting modal sheet, navigation container, or SwiftUI view is dismissed.
+    public func handleHostDismissal() {
+        let wasActiveHost = client.isAttachedWebView(self)
+        let stillVisible = client.snapshot().visible
+        notifyDismissOnce()
+        if wasActiveHost && stillVisible {
+            client.dismiss()
+        }
+        detachAndCleanup()
     }
 
     /// Detaches from the client, removes the script message handler, and releases subscriptions.
@@ -138,13 +238,8 @@ public final class AlbusMessengerViewController: UIViewController,
         guard !isCleanedUp else { return }
         isCleanedUp = true
 
-        stopObservingForeground()
-        closeSubscription?.cancel()
-        closeSubscription = nil
-
         client.detachWebView(self)
-        userContentController?.removeScriptMessageHandler(forName: Self.scriptMessageHandlerName)
-        userContentController = nil
+        resources.teardown()
         webView?.navigationDelegate = nil
         webView?.uiDelegate = nil
     }
@@ -182,7 +277,8 @@ public final class AlbusMessengerViewController: UIViewController,
         client.handleWebViewMessage(
             rawData: rawData,
             sourceURL: verifiedSourceURL,
-            isMainFrame: frameInfo.isMainFrame
+            isMainFrame: frameInfo.isMainFrame,
+            onOpenExternalURL: onOpenExternalURL
         )
     }
 
@@ -254,20 +350,29 @@ public final class AlbusMessengerViewController: UIViewController,
         client.openExternalURL(url)
     }
 
+    private func notifyDismissOnce() {
+        guard !hasNotifiedDismiss else { return }
+        hasNotifiedDismiss = true
+        onDismiss?()
+    }
+
     private func subscribeToCloseEvents() {
-        closeSubscription?.cancel()
-        closeSubscription = client.on(.close) { [weak self] _ in
+        let subscription = client.on(.close) { [weak self] _ in
             guard let self else { return }
-            self.onDismiss?()
-            if self.presentingViewController != nil && !self.isBeingDismissed {
+            self.notifyDismissOnce()
+            if self.onDismiss == nil,
+               self.presentingViewController?.presentedViewController === self,
+               !self.isBeingDismissed
+            {
                 self.dismiss(animated: true)
             }
         }
+        resources.setCloseSubscription(subscription)
     }
 
     private func startObservingForeground() {
-        guard foregroundObserver == nil else { return }
-        foregroundObserver = NotificationCenter.default.addObserver(
+        guard !resources.hasForegroundObserver() else { return }
+        let observer = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,
             queue: .main
@@ -276,13 +381,11 @@ public final class AlbusMessengerViewController: UIViewController,
                 _ = await self?.client.handleAppForeground()
             }
         }
+        resources.setForegroundObserver(observer)
     }
 
     private func stopObservingForeground() {
-        if let observer = foregroundObserver {
-            NotificationCenter.default.removeObserver(observer)
-            foregroundObserver = nil
-        }
+        resources.setForegroundObserver(nil)
     }
 }
 
@@ -292,8 +395,8 @@ public final class AlbusMessengerViewController: UIViewController,
 public extension Albus {
     /// Presents the Albus messenger modally from a UIKit view controller.
     ///
-    /// If an `AlbusMessengerViewController` is already presented by `presentingViewController`,
-    /// updates its destination via the native bridge without reloading the WebView.
+    /// If an `AlbusMessengerViewController` is already presented (directly or wrapped inside a
+    /// `UINavigationController`), updates its destination via the native bridge without reloading.
     @discardableResult
     static func present(
         _ options: AlbusPresentOptions = AlbusPresentOptions(),
@@ -301,19 +404,48 @@ public extension Albus {
         animated: Bool = true,
         completion: (() -> Void)? = nil
     ) -> AlbusMessengerViewController {
-        if let existing = presentingViewController.presentedViewController as? AlbusMessengerViewController {
+        if let existing = findExistingMessenger(from: presentingViewController) {
             shared.present(options)
             completion?()
             return existing
         }
 
+        let hostPresenter = topMostPresenter(from: presentingViewController)
         let controller = AlbusMessengerViewController(
             client: shared,
             initialOptions: options
         )
         controller.modalPresentationStyle = .pageSheet
-        presentingViewController.present(controller, animated: animated, completion: completion)
+        controller.presentationController?.delegate = controller
+        hostPresenter.present(controller, animated: animated, completion: completion)
         return controller
+    }
+
+    private static func findExistingMessenger(
+        from root: UIViewController
+    ) -> AlbusMessengerViewController? {
+        var current: UIViewController? = root
+        while let vc = current {
+            if let messenger = vc as? AlbusMessengerViewController, !messenger.isBeingDismissed {
+                return messenger
+            }
+            if let nav = vc as? UINavigationController,
+               let messenger = nav.viewControllers.first(where: { $0 is AlbusMessengerViewController }) as? AlbusMessengerViewController,
+               !nav.isBeingDismissed
+            {
+                return messenger
+            }
+            current = vc.presentedViewController
+        }
+        return nil
+    }
+
+    private static func topMostPresenter(from root: UIViewController) -> UIViewController {
+        var current = root
+        while let presented = current.presentedViewController, !presented.isBeingDismissed {
+            current = presented
+        }
+        return current
     }
 }
 #endif

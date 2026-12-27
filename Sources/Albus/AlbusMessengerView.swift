@@ -55,7 +55,7 @@ public struct AlbusMessengerView: UIViewControllerRepresentable {
         _ uiViewController: AlbusMessengerViewController,
         coordinator: Coordinator
     ) {
-        uiViewController.detachAndCleanup()
+        uiViewController.handleHostDismissal()
     }
 }
 #endif

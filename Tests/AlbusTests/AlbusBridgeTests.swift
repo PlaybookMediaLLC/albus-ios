@@ -111,6 +111,36 @@ final class AlbusBridgeTests: XCTestCase {
             instanceOrigin: origin
         ))
 
+        // Accepts unread counts 0 and 1 (regression test for Darwin NSNumber-to-Bool bridging!)
+        XCTAssertEqual(
+            parseWebViewBridgeMessage(rawData: #"{"type":"unread","data":{"count":0}}"#, sourceURL: validURL, isMainFrame: true, instanceOrigin: origin),
+            .unread(count: 0)
+        )
+        XCTAssertEqual(
+            parseWebViewBridgeMessage(rawData: #"{"type":"unread","data":{"count":1}}"#, sourceURL: validURL, isMainFrame: true, instanceOrigin: origin),
+            .unread(count: 1)
+        )
+        // Rejects boolean false and fractional floats in unread
+        XCTAssertNil(parseWebViewBridgeMessage(
+            rawData: #"{"type":"unread","data":{"count":false}}"#,
+            sourceURL: validURL,
+            isMainFrame: true,
+            instanceOrigin: origin
+        ))
+        XCTAssertNil(parseWebViewBridgeMessage(
+            rawData: #"{"type":"unread","data":{"count":1.5}}"#,
+            sourceURL: validURL,
+            isMainFrame: true,
+            instanceOrigin: origin
+        ))
+        // Rejects numeric 1 masquerading as boolean `success` in identify
+        XCTAssertNil(parseWebViewBridgeMessage(
+            rawData: #"{"type":"identify","data":{"success":1}}"#,
+            sourceURL: validURL,
+            isMainFrame: true,
+            instanceOrigin: origin
+        ))
+
         // Accepts all 7 allowlisted event types from trusted main frame
         XCTAssertEqual(
             parseWebViewBridgeMessage(rawData: readyJSON, sourceURL: validURL, isMainFrame: true, instanceOrigin: origin),
@@ -172,9 +202,9 @@ final class AlbusBridgeTests: XCTestCase {
             resolveVerifiedBridgeSourceURL(securityOriginURL: secValid, requestURL: reqValid, instanceOrigin: origin),
             reqValid
         )
-        XCTAssertEqual(
-            resolveVerifiedBridgeSourceURL(securityOriginURL: secValid, requestURL: nil, instanceOrigin: origin),
-            secValid
+        // Fail closed when requestURL is nil even if securityOrigin matches
+        XCTAssertNil(
+            resolveVerifiedBridgeSourceURL(securityOriginURL: secValid, requestURL: nil, instanceOrigin: origin)
         )
         XCTAssertNil(
             resolveVerifiedBridgeSourceURL(securityOriginURL: secEvil, requestURL: reqValid, instanceOrigin: origin)
@@ -256,5 +286,28 @@ final class AlbusBridgeTests: XCTestCase {
         XCTAssertFalse(queue.isReady)
         queue.sendIfReady(.close)
         XCTAssertEqual(host.scripts.count, 2)
+
+        // Calling markReady() or send() while detached must NOT mark ready or buffer stale commands
+        queue.markReady()
+        XCTAssertFalse(queue.isReady)
+        queue.send(.session(token: "stale_token"))
+        queue.attach(host)
+        queue.markReady()
+        queue.flush()
+        XCTAssertEqual(host.scripts.count, 2)
+    }
+
+    func testOpenCommandOmitsEmptyStringOptionalFields() {
+        let json = AlbusNativeCommand.open(
+            AlbusPresentOptions(
+                view: .messages,
+                conversationId: "",
+                articleId: "",
+                postId: "",
+                entryId: "",
+                query: ""
+            )
+        ).toJSONString()
+        XCTAssertEqual(json, #"{"type":"open","view":"messages"}"#)
     }
 }

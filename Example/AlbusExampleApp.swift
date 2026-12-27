@@ -9,6 +9,7 @@ struct AlbusExampleApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var showMessenger = false
+    @State private var presentOptions: AlbusPresentOptions?
     @State private var unreadCount = 0
     @State private var statusText = "Anonymous session"
     @State private var unreadSubscription: AlbusSubscription?
@@ -41,7 +42,9 @@ struct AlbusExampleApp: App {
                     Divider()
 
                     Button("Open Support Messenger") {
-                        Albus.present(AlbusPresentOptions(view: .messages))
+                        let options = AlbusPresentOptions(view: .messages)
+                        presentOptions = options
+                        Albus.present(options)
                         showMessenger = true
                     }
                     .buttonStyle(.borderedProminent)
@@ -68,8 +71,11 @@ struct AlbusExampleApp: App {
             }
             .sheet(isPresented: $showMessenger) {
                 AlbusMessengerView(
-                    options: AlbusPresentOptions(view: .messages),
-                    onDismiss: { showMessenger = false }
+                    options: presentOptions,
+                    onDismiss: {
+                        showMessenger = false
+                        presentOptions = nil
+                    }
                 )
                 .ignoresSafeArea()
             }
@@ -98,11 +104,15 @@ struct AlbusExampleApp: App {
         unreadSubscription = Albus.onUnreadCountChange { count in
             unreadCount = count
         }
-        openSubscription = Albus.on(.open) { _ in
+        openSubscription = Albus.on(.open) { event in
+            if case .open(let options) = event {
+                presentOptions = options
+            }
             showMessenger = true
         }
         closeSubscription = Albus.on(.close) { _ in
             showMessenger = false
+            presentOptions = nil
         }
     }
 

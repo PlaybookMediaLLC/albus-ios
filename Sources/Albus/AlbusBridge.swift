@@ -39,11 +39,21 @@ public enum AlbusNativeCommand: Sendable, Equatable {
         case .open(let options):
             object["type"] = "open"
             if let view = options.view { object["view"] = view.rawValue }
-            if let conversationId = options.conversationId { object["conversationId"] = conversationId }
-            if let articleId = options.articleId { object["articleId"] = articleId }
-            if let postId = options.postId { object["postId"] = postId }
-            if let entryId = options.entryId { object["entryId"] = entryId }
-            if let query = options.query { object["query"] = query }
+            if let conversationId = options.conversationId, !conversationId.isEmpty {
+                object["conversationId"] = conversationId
+            }
+            if let articleId = options.articleId, !articleId.isEmpty {
+                object["articleId"] = articleId
+            }
+            if let postId = options.postId, !postId.isEmpty {
+                object["postId"] = postId
+            }
+            if let entryId = options.entryId, !entryId.isEmpty {
+                object["entryId"] = entryId
+            }
+            if let query = options.query, !query.isEmpty {
+                object["query"] = query
+            }
 
         case .close:
             object["type"] = "close"
@@ -179,8 +189,7 @@ public enum AlbusParsedBridgeEvent: Sendable, Equatable {
 
 /// Fail-closed verification combining `WKFrameInfo.securityOrigin` and `WKFrameInfo.request.url`.
 ///
-/// Requires a valid `securityOriginURL` matching `instanceOrigin`, and if `requestURL` is present,
-/// verifies it matches `instanceOrigin` as well before returning a trusted source URL.
+/// Requires BOTH a valid `securityOriginURL` AND a non-nil `requestURL` matching `instanceOrigin`.
 public func resolveVerifiedBridgeSourceURL(
     securityOriginURL: URL?,
     requestURL: URL?,
@@ -195,15 +204,13 @@ public func resolveVerifiedBridgeSourceURL(
     else {
         return nil
     }
-    if let requestURL {
-        guard let reqOrigin = AlbusOrigin.canonicalOrigin(for: requestURL),
-              reqOrigin == instanceOrigin
-        else {
-            return nil
-        }
-        return requestURL
+    guard let requestURL,
+          let reqOrigin = AlbusOrigin.canonicalOrigin(for: requestURL),
+          reqOrigin == instanceOrigin
+    else {
+        return nil
     }
-    return securityOriginURL
+    return requestURL
 }
 
 /// Fail-closed parser for inbound `window.webkit.messageHandlers.quills.postMessage` events.
@@ -261,12 +268,12 @@ public func parseWebViewBridgeMessage(
 
     case .identify:
         let errorMessage = data["error"] as? String
-        let successValue = data["success"] as? Bool
+        let successValue = extractBool(data["success"])
         if errorMessage == nil && successValue == nil {
             return nil
         }
         let user = parseBridgeUser(data["user"])
-        let anonymous = (data["anonymous"] as? Bool) ?? false
+        let anonymous = extractBool(data["anonymous"]) ?? false
         return .identify(
             success: successValue ?? false,
             user: user,
@@ -303,14 +310,34 @@ public func parseWebViewBridgeMessage(
 
 private func extractInteger(_ value: Any?) -> Int? {
     guard let value else { return nil }
-    if value is Bool { return nil }
+    // Check exact Swift Bool type rather than `value is Bool` because on Darwin Foundation
+    // `NSNumber(value: 0)` and `NSNumber(value: 1)` evaluate `is Bool == true`.
+    if type(of: value) == Bool.self { return nil }
     if let number = value as? NSNumber {
         if CFGetTypeID(number) == CFBooleanGetTypeID() {
             return nil
         }
-        return number.intValue
+        let doubleValue = number.doubleValue
+        guard doubleValue.isFinite,
+              doubleValue.rounded(.towardZero) == doubleValue,
+              let exact = Int(exactly: doubleValue)
+        else {
+            return nil
+        }
+        return exact
     }
     return value as? Int
+}
+
+private func extractBool(_ value: Any?) -> Bool? {
+    guard let value else { return nil }
+    if type(of: value) == Bool.self, let boolVal = value as? Bool {
+        return boolVal
+    }
+    if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+        return number.boolValue
+    }
+    return nil
 }
 
 private func parseBridgeUser(_ value: Any?) -> AlbusUser? {
@@ -336,16 +363,24 @@ public protocol AlbusWebViewHost: AnyObject {
 @MainActor
 public final class WebViewCommandQueue {
     private weak var webView: (any AlbusWebViewHost)?
-    public private(set) var isReady: Bool = false
+    private var ready: Bool = false
     private var pending: [AlbusNativeCommand] = []
 
+    public var isReady: Bool {
+        webView != nil && ready
+    }
+
     public init() {}
+
+    public func isAttached(_ host: any AlbusWebViewHost) -> Bool {
+        webView === host
+    }
 
     public func attach(_ handle: (any AlbusWebViewHost)?) {
         let isSameHandle = (handle != nil && webView === handle)
         self.webView = handle
         if handle == nil || !isSameHandle {
-            self.isReady = false
+            self.ready = false
             self.pending.removeAll()
         }
     }
@@ -356,7 +391,11 @@ public final class WebViewCommandQueue {
     }
 
     public func markReady() {
-        isReady = true
+        guard webView != nil else {
+            ready = false
+            return
+        }
+        ready = true
     }
 
     public func clearPending() {
@@ -364,17 +403,18 @@ public final class WebViewCommandQueue {
     }
 
     public func reset() {
-        isReady = false
+        ready = false
         pending.removeAll()
     }
 
     public func sendIfReady(_ command: AlbusNativeCommand) {
-        guard let webView, isReady else { return }
+        guard let webView, ready else { return }
         webView.evaluateAlbusJavaScript(buildNativeCommandScript(command))
     }
 
     public func send(_ command: AlbusNativeCommand) {
-        if let webView, isReady {
+        guard let webView else { return }
+        if ready {
             webView.evaluateAlbusJavaScript(buildNativeCommandScript(command))
             return
         }
@@ -382,7 +422,7 @@ public final class WebViewCommandQueue {
     }
 
     public func flush() {
-        guard let webView, isReady else { return }
+        guard let webView, ready else { return }
         let queued = pending
         pending.removeAll()
         for command in queued {

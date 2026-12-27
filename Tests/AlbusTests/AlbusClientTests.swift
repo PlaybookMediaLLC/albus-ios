@@ -442,4 +442,203 @@ final class AlbusClientTests: XCTestCase {
         XCTAssertFalse(host.scripts.contains(nullSessionScript))
         XCTAssertFalse(host.scripts.contains { $0.contains("wgs_identified_1") })
     }
+
+    func testTokenRedactionInDescriptionsAndDebugDescriptions() {
+        let secretSession = AlbusStoredSession(
+            token: "wgs_super_secret_token_999",
+            identified: true,
+            user: AlbusUser(id: "u1", name: "Ada", email: "ada@acme.test")
+        )
+        let secretPush = AlbusStoredPushRecord(
+            token: "apns_super_secret_device_token_888",
+            provider: "apns",
+            appId: "com.acme.ios",
+            environment: .production
+        )
+        let snapshot = AlbusMessengerSnapshot(
+            configured: true,
+            visible: true,
+            presentOptions: AlbusPresentOptions(view: .messages),
+            unreadCount: 3,
+            url: URL(string: "\(origin)/api/quills-public/acme/widget/native"),
+            instanceOrigin: origin,
+            session: secretSession
+        )
+
+        for rendered in [
+            String(describing: secretSession),
+            String(reflecting: secretSession),
+            String(describing: snapshot),
+            String(reflecting: snapshot),
+        ] {
+            XCTAssertTrue(rendered.contains("[REDACTED]"))
+            XCTAssertFalse(rendered.contains("wgs_super_secret_token_999"))
+        }
+
+        for rendered in [
+            String(describing: secretPush),
+            String(reflecting: secretPush),
+        ] {
+            XCTAssertTrue(rendered.contains("[REDACTED]"))
+            XCTAssertFalse(rendered.contains("apns_super_secret_device_token_888"))
+        }
+    }
+
+    func testNavigateBridgeEventUsesPerViewOverrideAndBlocksUnsafeSchemes() throws {
+        let server = MockAlbusServer()
+        let client = AlbusClient()
+        var configURLs: [URL] = []
+        var viewOverrideURLs: [URL] = []
+
+        try client.configure(AlbusConfiguration(
+            instanceUrl: origin,
+            workspace: "acme",
+            storage: InMemorySessionStorage(),
+            urlSession: server.urlSession,
+            onOpenExternalURL: { url in configURLs.append(url) }
+        ))
+
+        let trustedURL = URL(string: "\(origin)/api/quills-public/acme/widget/native")!
+        client.handleWebViewMessage(
+            rawData: #"{"type":"navigate","data":{"url":"https://docs.acme.test/guide"}}"#,
+            sourceURL: trustedURL,
+            isMainFrame: true,
+            onOpenExternalURL: { url in viewOverrideURLs.append(url) }
+        )
+        client.handleWebViewMessage(
+            rawData: #"{"type":"navigate","data":{"url":"javascript:alert(1)"}}"#,
+            sourceURL: trustedURL,
+            isMainFrame: true,
+            onOpenExternalURL: { url in viewOverrideURLs.append(url) }
+        )
+        client.handleWebViewMessage(
+            rawData: #"{"type":"navigate","data":{"url":"file:///etc/passwd"}}"#,
+            sourceURL: trustedURL,
+            isMainFrame: true,
+            onOpenExternalURL: { url in viewOverrideURLs.append(url) }
+        )
+
+        XCTAssertEqual(viewOverrideURLs, [URL(string: "https://docs.acme.test/guide")!])
+        XCTAssertTrue(configURLs.isEmpty)
+    }
+
+    func testHandlePushReturnsFalseWhenNotConfigured() async {
+        let client = AlbusClient()
+        let payload = AlbusPushPayload(workspace: "acme", conversationId: "conv_1", messageId: "msg_1")
+        let handled = await client.handlePush(payload)
+        XCTAssertFalse(handled)
+    }
+
+    func testLogoutRacingWithInFlightSyncSessionDoesNotPoisonKeychain() async throws {
+        let server = MockAlbusServer()
+        let storage = InMemorySessionStorage()
+        let anonStarted = AsyncSignal()
+        let releaseAnon = DispatchSemaphore(value: 0)
+
+        server.setCustomHandler { req in
+            if req.method == "POST", req.url.hasSuffix("/anonymous-session") {
+                anonStarted.signal()
+                _ = releaseAnon.wait(timeout: .now() + 5)
+                return (200, [:], ["sessionToken": "wgs_stale_raced_anon"])
+            }
+            return nil
+        }
+
+        let client = AlbusClient()
+        try client.configure(AlbusConfiguration(
+            instanceUrl: origin,
+            workspace: "acme",
+            storage: storage,
+            urlSession: server.urlSession
+        ))
+
+        let host = MockWebViewHost()
+        let trustedURL = URL(string: "\(origin)/api/quills-public/acme/widget/native")!
+        client.present(AlbusPresentOptions(view: .messages))
+        client.attachWebView(host)
+        client.handleWebViewMessage(
+            rawData: #"{"type":"ready","data":{}}"#,
+            sourceURL: trustedURL,
+            isMainFrame: true
+        )
+
+        // Wait until POST /anonymous-session is actually in flight on URLSession's worker thread.
+        await anonStarted.wait()
+
+        // Trigger logout while anonymous-session mint is still in flight.
+        await client.logout()
+        releaseAnon.signal()
+
+        // Allow any trailing continuation to settle.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let sessionKey = AlbusSessionStore.sessionStorageKey(origin: origin, workspace: "acme")
+        XCTAssertNil(storage.getItem(sessionKey))
+        XCTAssertNil(client.snapshot().session)
+        XCTAssertFalse(host.scripts.contains { $0.contains("wgs_stale_raced_anon") })
+    }
+
+    func testSetPushToken401DuringConcurrentIdentifyDoesNotWipeIdentifiedSession() async throws {
+        let server = MockAlbusServer()
+        let storage = InMemorySessionStorage()
+        let client = AlbusClient()
+        try client.configure(AlbusConfiguration(
+            instanceUrl: origin,
+            workspace: "acme",
+            storage: storage,
+            urlSession: server.urlSession
+        ))
+
+        // Seed an anonymous session first.
+        _ = try await client.setPushToken("initial-tok", appId: "com.acme.ios")
+        XCTAssertEqual(client.snapshot().session?.token, "wgs_anon_1")
+
+        let pushStarted = AsyncSignal()
+        let releaseOldAnonPush401 = DispatchSemaphore(value: 0)
+
+        server.setCustomHandler { req in
+            // Only gate the push registration carrying the old anonymous token, then return 401
+            // (simulating the server revoking the anonymous token as identify() merges it).
+            if req.method == "POST",
+               req.url.hasSuffix("/push-devices"),
+               req.authorization == "Bearer wgs_anon_1"
+            {
+                pushStarted.signal()
+                _ = releaseOldAnonPush401.wait(timeout: .now() + 5)
+                return (401, [:], ["message": "Anonymous session merged"])
+            }
+            return nil
+        }
+
+        var errorCodes: [String] = []
+        _ = client.on(.error) { event in
+            if case .error(let code, _) = event {
+                errorCodes.append(code)
+            }
+        }
+
+        // Launch setPushToken under wgs_anon_1.
+        let pushTask = Task {
+            try await client.setPushToken("raced-apns-tok", appId: "com.acme.ios")
+        }
+
+        await pushStarted.wait()
+
+        // Concurrently identify() succeeds and stores wgs_identified_1.
+        let idResult = await client.identify(ssoToken: "valid-jwt-race")
+        XCTAssertTrue(idResult.success)
+        XCTAssertEqual(client.snapshot().session?.token, "wgs_identified_1")
+
+        // Release the stale 401 from the pre-identify push request.
+        releaseOldAnonPush401.signal()
+        let pushResult = try await pushTask.value
+        XCTAssertTrue(pushResult.registered)
+
+        // Identified session MUST remain intact in both memory and Keychain, with no SESSION_EXPIRED.
+        XCTAssertEqual(client.snapshot().session?.token, "wgs_identified_1")
+        XCTAssertEqual(client.snapshot().session?.identified, true)
+        let store = AlbusSessionStore(storage: storage, origin: origin, workspace: "acme")
+        XCTAssertEqual(store.loadSession()?.token, "wgs_identified_1")
+        XCTAssertFalse(errorCodes.contains("SESSION_EXPIRED"))
+    }
 }
